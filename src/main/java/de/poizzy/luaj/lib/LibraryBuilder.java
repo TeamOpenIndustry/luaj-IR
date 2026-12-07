@@ -15,7 +15,6 @@ import java.lang.reflect.Modifier;
 import java.util.*;
 
 public class LibraryBuilder {
-    private static final String CONSTRUCTOR = "CONSTRUCTOR";
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
     private static final ClassValue<FunctionBinding[]> FUNCTION_BINDINGS = new ClassValue<FunctionBinding[]>() {
         @Override
@@ -33,6 +32,18 @@ public class LibraryBuilder {
             return computeVariables(type);
         }
     };
+    private static final ClassValue<ClassBinding> CLASS_BINDINGS = new ClassValue<ClassBinding>() {
+        @Override
+        protected ClassBinding computeValue(Class<?> type) {
+            try {
+                return new ClassBinding(type);
+            } catch (Throwable e) {
+                throw new IllegalStateException("Failed to bind Lua class " + type.getName(), e);
+            }
+        }
+    };
+
+    private static final Map<Class<?>, LuaTable> INSTANCES = new HashMap<>();
 
     private enum Kind {
         VARARGS(Functions.VarArgs.class, MethodType.methodType(Varargs.class, Varargs.class)),
@@ -105,6 +116,79 @@ public class LibraryBuilder {
             }
         }
     }
+
+    private static final class ClassBinding {
+        final LuaTable meta;
+        final List<FunctionBinding> staticFunctions = new ArrayList<>();
+        final List<FunctionBinding> instanceFunctions = new ArrayList<>();
+
+        ClassBinding(Class<?> type) throws Throwable {
+            Map<LuaValue, VariableBinding> variables = new HashMap<>();
+            for (VariableBinding v : VARIABLE_BINDINGS.get(type)) {
+                variables.put(v.name, v);
+            }
+
+            this.meta = new LuaTable();
+            meta.set(LuaValue.INDEX, new TwoArgFunction((t, k) -> {
+                VariableBinding v = variables.get(k);
+                return v == null ? LuaValue.NIL : v.get(((LuaInstance) t).self);
+            }));
+            meta.set(LuaValue.NEWINDEX, new ThreeArgFunction((t, k, val) -> {
+                VariableBinding v = variables.get(k);
+                if (v == null) {
+                    t.rawset(k, val);
+                } else {
+                    v.set(((LuaInstance) t).self, val);
+                }
+                return LuaValue.NIL;
+            }));
+
+            for (FunctionBinding b : FUNCTION_BINDINGS.get(type)) {
+                (b.isStatic ? staticFunctions : instanceFunctions).add(b);
+            }
+        }
+
+        LuaInstance create(LuaClass template, Varargs args) {
+            try {
+                LuaClass self = template.createInstance();
+
+                LuaInstance instance = new LuaInstance(0, instanceFunctions.size(), self);
+                for (FunctionBinding b : instanceFunctions) {
+                    instance.set(b.key, b.instantiate(self));
+                }
+                instance.setmetatable(meta);
+
+                switch (args.narg()) {
+                    case 0:
+                        self.constructor();
+                        break;
+                    case 1:
+                        self.constructor(args.arg1());
+                        break;
+                    case 2:
+                        self.constructor(args.arg1(), args.arg(2));
+                        break;
+                    case 3:
+                        self.constructor(args.arg1(), args.arg(3));
+                        break;
+                }
+
+                // Always run the varArgs constructor
+                self.constructor(args);
+                return instance;
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable e) {
+                throw new LuaError(e);
+            }
+        }
+    }
+
+    public static LuaInstance instantiate(LuaClass template, Varargs args) {
+        return CLASS_BINDINGS.get(template.getClass()).create(template, args);
+    }
+
+
 
     private static FunctionBinding[] computeFunctions(Class<?> clazz) throws Throwable {
         Map<String, FunctionBinding> found = new LinkedHashMap<>();
@@ -200,75 +284,45 @@ public class LibraryBuilder {
         return new FunctionBinding(name, kind, isStatic, factory);
     }
 
-    private static void register(LuaValue env, String name, LuaTable table) {
+    public static LuaValue getMethodTable(Class<?> type) {
+        return INSTANCES.get(type);
+    }
+
+    private static void register(Class<?> clazz, LuaValue env, String name, LuaTable table) {
         env.set(name, table);
+        INSTANCES.put(clazz, table);
         if (!env.get("package").isnil()) {
             env.get("package").get("loaded").set(name, table);
         }
     }
 
-    private static void initLuaClass(Class<?> type, String name, LuaValue env, FunctionBinding[] bindings) throws Throwable {
-        Constructor<?> c = type.getDeclaredConstructor();
-        c.setAccessible(true);
-        MethodHandle ctor = LOOKUP.unreflectConstructor(c).asType(MethodType.methodType(Object.class));
-
-        VariableBinding[] variableBindings = VARIABLE_BINDINGS.get(type);
-        Map<LuaValue, VariableBinding> variables = new HashMap<>();
-        for (VariableBinding v : variableBindings) {
-            variables.put(v.name, v);
-        }
-
-        LuaTable meta = new LuaTable();
-        meta.set(LuaValue.INDEX, new TwoArgFunction((t, k) -> {
-            VariableBinding v = variables.get(k);
-            return v == null ? LuaValue.NIL : v.get(((LuaInstance) t).self);
-        }));
-        meta.set(LuaValue.NEWINDEX, new ThreeArgFunction((t, k, val) -> {
-            VariableBinding v = variables.get(k);
-            if (v == null) {
-                t.rawset(k, val);
-            } else {
-                v.set(((LuaInstance) t).self, val);
-            }
-            return LuaValue.NIL;
-        }));
+    private static void initLuaClass(LuaClass template, String name, LuaValue env) throws Throwable {
+        Class<?> type = template.getClass();
+        ClassBinding binding = CLASS_BINDINGS.get(type);
 
         LuaTable classTable = new LuaTable();
-        classTable.set("new", new VarArgFunction(args -> {
-            try {
-                Object o = (Object) ctor.invokeExact();
-                LuaClass self = (LuaClass) o;
 
-                LuaInstance instance = new LuaInstance(0, bindings.length, self);
-                for (FunctionBinding b : bindings) {
-                    instance.set(b.key, b.instantiate(self));
-                }
+        for (FunctionBinding b : binding.staticFunctions) {
+            classTable.set(b.key, b.instantiate(null));
+        }
+        classTable.set("new", new VarArgFunction(args -> binding.create(template, args)));
 
-                instance.setmetatable(meta);
-
-                self.constructor((VarArgFunction) classTable.get("new"), args);
-                return instance;
-            } catch (RuntimeException | Error e) {
-                throw e;
-            } catch (Throwable e) {
-                throw new LuaError(e);
-            }
-        }));
-
-        register(env, name, classTable);
+        register(type, env, name, classTable);
     }
 
-
     public static void addModule(LuaModule module, LuaValue env) throws Throwable {
-        FunctionBinding[] bindings = FUNCTION_BINDINGS.get(module.getClass());
-
         String moduleName = module.name().isEmpty() ? module.getClass().getName() : module.name();
 
-        Class<?> moduleClass = module.getClass();
         if (module instanceof LuaClass) {
-            initLuaClass(moduleClass, moduleName, env, bindings);
-            return;
+            initLuaClass((LuaClass) module, moduleName, env);
+        } else {
+            initLuaModule(module, env, moduleName);
         }
+    }
+
+    private static void initLuaModule(LuaModule module, LuaValue env, String moduleName) throws Throwable {
+        Class<?> type = module.getClass();
+        FunctionBinding[] bindings = FUNCTION_BINDINGS.get(type);
 
         LuaTable table = new LuaTable(0, bindings.length);
 
@@ -278,7 +332,6 @@ public class LibraryBuilder {
             table.set(b.key, b.instantiate(module));
         }
 
-
         if (moduleName.equals("_G")) {
             LuaValue key = LuaValue.NIL;
             while (true) {
@@ -287,8 +340,9 @@ public class LibraryBuilder {
                 if (key.isnil()) break;
                 env.set(key, entry.arg(2));
             }
+            INSTANCES.put(type, (LuaTable) env);
         } else {
-            register(env, moduleName, table);
+            register(type, env, moduleName, table);
         }
     }
 }

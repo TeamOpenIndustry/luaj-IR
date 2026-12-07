@@ -28,4 +28,19 @@ public interface LuaModule {
      *         is used; {@code "_G"} installs functions as globals
      */
     String name();
+
+    /**
+     * Returns the method table of this module: the Lua table built from the
+     * {@link de.poizzy.luaj.annotations.LuaFunction} methods of the module's runtime
+     * class, as resolved by {@link #getClass()}.
+     *
+     * <p>This is useful when Java code needs to look up or call the module's Lua
+     * functions directly. Because the lookup is based on the runtime class, a subclass
+     * of a module class resolves to its own method table.
+     *
+     * @return the method table for this module's class
+     */
+    default LuaValue self() {
+        return LibraryBuilder.getMethodTable(getClass());
+    }
 }
