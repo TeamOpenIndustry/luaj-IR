@@ -3,9 +3,9 @@
 	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
 	<modelVersion>4.0.0</modelVersion>
 
-	<groupId>de.poizy</groupId>
+	<groupId>de.poizzy</groupId>
 	<artifactId>luaj-ir</artifactId>
-	<version>3.1.1</version>
+	<version>3.1.2</version>
 
 	<packaging>jar</packaging>
 
