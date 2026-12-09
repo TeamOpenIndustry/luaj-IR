@@ -15,7 +15,7 @@ jobs:
           server-username: MAVEN_USERNAME
           server-password: MAVEN_PASSWORD
       - name: keyscan
-        run: mkdir -p ~/.ssh/ && ssh-keyscan -t rsa teamopenindustry.cc >> ~/.ssh/known_hosts
+        run: mkdir -p ~/.ssh/ && ssh-keyscan -T 10 -t rsa,ecdsa teamopenindustry.cc >> ~/.ssh/known_hosts
       - name: Deploy
         run: mvn --batch-mode deploy
         env:
